@@ -11,6 +11,10 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
+<!-- Firebase SDK -->
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics-compat.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
 <style>
 :root{
@@ -398,14 +402,62 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);-webk
 </div>
 
 <script>
+// ══ FIREBASE CONFIG ══
+const firebaseConfig = {
+  apiKey: "AIzaSyDbJ1-AyupHZBZ6EPI-21EOlC_i-JWO00s",
+  authDomain: "stockflow-3e549.firebaseapp.com",
+  databaseURL: "https://stockflow-3e549-default-rtdb.firebaseio.com",
+  projectId: "stockflow-3e549",
+  storageBucket: "stockflow-3e549.firebasestorage.app",
+  messagingSenderId: "625209244392",
+  appId: "1:625209244392:web:a6b7e9f98219a120d0275d",
+  measurementId: "G-YWFXDG66VS"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.database();
+const DB_REF = db.ref('stockflow');
+
 // ══ STATE ══
 let state={products:[],variants:[],parties:[],transactions:[]};
 let sChart=null,tChart=null,curPage='dashboard',selTxType='PURCHASE';
 let hTF='',hPF='';
 const LOW=5;
+let _fbSaveTimeout=null;
 
 document.addEventListener('DOMContentLoaded',()=>{
-  loadData();
+  // Show loading overlay
+  showLoading(true);
+  // Setup Firebase real-time listener
+  DB_REF.on('value', (snapshot)=>{
+    const data = snapshot.val();
+    if(data){
+      state = {
+        products: data.products ? Object.values(data.products) : [],
+        variants: data.variants ? Object.values(data.variants) : [],
+        parties:  data.parties  ? Object.values(data.parties)  : [],
+        transactions: data.transactions ? Object.values(data.transactions) : []
+      };
+    } else {
+      // Try migrating from localStorage on first load
+      try{const s=localStorage.getItem('sf_mob2');if(s){state=JSON.parse(s);saveData();toast('Local data Firebase এ migrate হয়েছে 🎉','success');}}catch(e){}
+    }
+    showLoading(false);
+    renderAll();
+    setupListeners();
+    document.getElementById('trans-date').value=today();
+    document.getElementById('dash-date').textContent=new Date().toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
+    selType('PURCHASE');
+  }, (err)=>{
+    showLoading(false);
+    toast('Firebase connection error: '+err.message,'error');
+    // Fallback to localStorage
+    try{const s=localStorage.getItem('sf_mob2');if(s)state=JSON.parse(s);}catch(e){}
+    renderAll();
+    setupListeners();
+    document.getElementById('trans-date').value=today();
+    selType('PURCHASE');
+  });
+
   if(window.innerWidth>=768){
     document.getElementById('d-sidebar').style.display='flex';
     document.querySelectorAll('#d-sidebar .d-item').forEach(it=>it.addEventListener('click',()=>showPage(it.dataset.p)));
@@ -414,17 +466,43 @@ document.addEventListener('DOMContentLoaded',()=>{
     const sb=document.getElementById('d-sidebar');
     if(sb) sb.style.display=window.innerWidth>=768?'flex':'none';
   });
-  renderAll();
-  setupListeners();
-  document.getElementById('trans-date').value=today();
-  document.getElementById('dash-date').textContent=new Date().toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
-  selType('PURCHASE');
 });
+
+function showLoading(show){
+  let el=document.getElementById('fb-loading');
+  if(!el){
+    el=document.createElement('div');
+    el.id='fb-loading';
+    el.style.cssText='position:fixed;inset:0;background:rgba(15,17,23,.92);z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;';
+    el.innerHTML='<div style="font-size:38px;animation:spin 1s linear infinite">🔄</div><div style="font-size:14px;font-weight:700;color:#e8eaf6;">Firebase থেকে data লোড হচ্ছে…</div>';
+    const style=document.createElement('style');
+    style.textContent='@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}';
+    document.head.appendChild(style);
+    document.body.appendChild(el);
+  }
+  el.style.display=show?'flex':'none';
+}
 
 function today(){return new Date().toISOString().split('T')[0];}
 function gid(){return Date.now().toString(36)+Math.random().toString(36).substr(2,5);}
-function loadData(){try{const s=localStorage.getItem('sf_mob2');if(s)state=JSON.parse(s);}catch(e){}}
-function saveData(){localStorage.setItem('sf_mob2',JSON.stringify(state));}
+function loadData(){/* handled by Firebase listener */}
+function saveData(){
+  // Debounced save to Firebase
+  if(_fbSaveTimeout) clearTimeout(_fbSaveTimeout);
+  _fbSaveTimeout = setTimeout(()=>{
+    const fbData = {
+      products:     state.products.reduce((o,x)=>{o[x.id]=x;return o;},{}),
+      variants:     state.variants.reduce((o,x)=>{o[x.id]=x;return o;},{}),
+      parties:      state.parties.reduce((o,x)=>{o[x.id]=x;return o;},{}),
+      transactions: state.transactions.reduce((o,x)=>{o[x.id]=x;return o;},{})
+    };
+    DB_REF.set(fbData).catch(err=>{
+      toast('Save error: '+err.message,'error');
+      // Fallback save to localStorage
+      localStorage.setItem('sf_mob2',JSON.stringify(state));
+    });
+  }, 400);
+}
 function esc(s){if(!s)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 
 // ══ NAV ══
